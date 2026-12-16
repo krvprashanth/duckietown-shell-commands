@@ -111,12 +111,13 @@ def step_docker(
             PARTITION_MOUNTPOINT(ROOT_PARTITION), "var", "lib", "docker"
         )
 
-        # Launch DIND, publishing port 2375 so we can connect
+        # Launch DIND, publishing port 2375 so we can connect. The container is removed in
+        # `finally`, not automatically: if dockerd dies, its logs explain why.
         remote_docker_engine_container = local_docker.containers.run(
             image=DIND_IMAGE_NAME,
             detach=True,
-            remove=True,
-            auto_remove=True,
+            remove=False,
+            auto_remove=False,
             publish_all_ports=True,
             privileged=True,
             name="dts-disk-image-aux-docker",
@@ -124,16 +125,33 @@ def step_docker(
             entrypoint=["dockerd", "--host=tcp://0.0.0.0:2375", "--bridge=none"],
         )
 
-        dtslogger.info("Waiting 20 seconds for DIND to start inside the image…")
-        time.sleep(20)
-
-        # Inspect the container to get its IP (so we can connect to port 2375)
-        container_info = local_docker.api.inspect_container("dts-disk-image-aux-docker")
-        container_ip = container_info["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
-        endpoint_url = f"tcp://{container_ip}:2375"
+        dtslogger.info("Waiting for DIND to start inside the image…")
+        remote_docker = None
+        deadline = time.time() + 90
+        while remote_docker is None:
+            time.sleep(2)
+            remote_docker_engine_container.reload()
+            state = remote_docker_engine_container.attrs["State"]
+            if state["Status"] != "running":
+                logs = remote_docker_engine_container.logs(tail=40).decode(errors="replace")
+                raise RuntimeError(
+                    f"The DIND container stopped (status {state['Status']}, exit code "
+                    f"{state.get('ExitCode')}, error {state.get('Error') or 'none'}). Its last log lines:\n{logs}"
+                )
+            # connect to port 2375 on the container's IP
+            container_ip = remote_docker_engine_container.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
+            endpoint_url = f"tcp://{container_ip}:2375"
+            try:
+                candidate = docker.DockerClient(base_url=endpoint_url, timeout=5)
+                candidate.ping()
+                remote_docker = candidate
+            except Exception:
+                if time.time() > deadline:
+                    logs = remote_docker_engine_container.logs(tail=40).decode(errors="replace")
+                    raise RuntimeError(f"DIND did not answer at {endpoint_url} within 90 s. "
+                                       f"Its last log lines:\n{logs}")
 
         dtslogger.info(f"DIND is up—connecting to remote Docker at {endpoint_url}")
-        remote_docker = docker.DockerClient(base_url=endpoint_url)
 
         # 3) Collect all image names from each stack YAML
         abs_stacks_dir = os.path.abspath(STACKS_BASE_DIR)
@@ -174,6 +192,10 @@ def step_docker(
         # Stop the DIND container (if it exists) and unmount the partition
         try:
             remote_docker_engine_container.stop()
+        except Exception:
+            pass
+        try:
+            remote_docker_engine_container.remove(force=True)
         except Exception:
             pass
         try:

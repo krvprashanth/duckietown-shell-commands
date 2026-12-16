@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+
+set -x
+
+SD_DEVICE=/dev/sda1
+ROOT_PART_ID=1
+ROOT_GROWTH_TOLERANCE_BYTES=$((64 * 1024 * 1024))
+CONFIG_DIR=/data/config
+EVENTS_DIR=/data/stats/events
+USAGE_DIR=/data/stats/usage
+ROBOT_TYPE_FILE=${CONFIG_DIR}/robot_type
+ROBOT_HARDWARE_FILE=${CONFIG_DIR}/robot_hardware
+
+detect_root_blockdevs() {
+    ROOT_DEV="$(findmnt -n -o SOURCE /)" || return 1  # e.g. /dev/mmcblk0p1 or /dev/sda1
+    ROOT_DISK="/dev/$(lsblk -no PKNAME "$ROOT_DEV")" || return 1  # e.g. /dev/mmcblk0 or /dev/sda
+    ROOT_PART="$ROOT_DEV"
+
+    if [[ -z "$ROOT_DEV" || -z "$ROOT_DISK" ]]; then
+        return 1
+    fi
+
+    echo "Detected root: ROOT_DISK=$ROOT_DISK ROOT_PART=$ROOT_PART"
+}
+
+rootfs_uses_full_device() {
+    local device_bytes partition_bytes filesystem_bytes expected_minimum_bytes
+    local filesystem_metadata filesystem_block_count filesystem_block_size
+
+    device_bytes=$(blockdev --getsize64 "$ROOT_DISK") || return 1
+    partition_bytes=$(blockdev --getsize64 "$ROOT_PART") || return 1
+    # `df` excludes ext4 metadata blocks, so read the filesystem size from its superblock.
+    filesystem_metadata=$(tune2fs -l "$ROOT_PART") || return 1
+    filesystem_block_count=$(awk '$1 == "Block" && $2 == "count:" { print $3; exit }' <<< "$filesystem_metadata")
+    filesystem_block_size=$(awk '$1 == "Block" && $2 == "size:" { print $3; exit }' <<< "$filesystem_metadata")
+    if [[ ! "$filesystem_block_count" =~ ^[0-9]+$ || ! "$filesystem_block_size" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    filesystem_bytes=$((filesystem_block_count * filesystem_block_size))
+    expected_minimum_bytes=$((device_bytes - ROOT_GROWTH_TOLERANCE_BYTES))
+
+    if ((partition_bytes < expected_minimum_bytes)); then
+        echo "Root partition is $partition_bytes bytes; expected at least $expected_minimum_bytes bytes."
+        return 1
+    fi
+    if ((filesystem_bytes < expected_minimum_bytes)); then
+        echo "Root filesystem is $filesystem_bytes bytes; expected at least $expected_minimum_bytes bytes."
+        return 1
+    fi
+}
+
+safe_grow_rootfs() {
+  (
+    set -euo pipefail
+
+    detect_root_blockdevs || exit 1
+
+    # Only ext4
+    FSTYPE="$(findmnt -n -o FSTYPE /)" || exit 1
+    if [ "$FSTYPE" != "ext4" ]; then
+      echo "safe_grow_rootfs: root fstype=$FSTYPE, skipping"
+      exit 0
+    fi
+
+    # Partition number from /dev/mmcblk0p1 or /dev/sda1 -> 1
+    PART_NUM="$(echo "$ROOT_PART" | grep -oE '[0-9]+$')" || exit 1
+    if [[ -z "$PART_NUM" ]]; then
+      exit 1
+    fi
+
+    if rootfs_uses_full_device; then
+      echo "Root filesystem already uses the full SD card."
+      exit 0
+    fi
+
+    echo "safe_grow_rootfs: Fix GPT backup header and grow partition if needed..."
+    sgdisk --move-second-header "$ROOT_DISK" || exit 1
+    partprobe "$ROOT_DISK" || exit 1
+    growpart "$ROOT_DISK" "$PART_NUM" || exit 1
+    partprobe "$ROOT_DISK" || exit 1
+    sleep 1
+
+    echo "safe_grow_rootfs: Resizing filesystem (online)..."
+    resize2fs "$ROOT_PART" || exit 1
+    rootfs_uses_full_device || exit 1
+
+    echo "safe_grow_rootfs: done"
+  )
+}
+
+setup_etc_hosts() {
+    cat >/etc/hosts <<EOL
+127.0.0.1	localhost
+127.0.0.1	$(cat /etc/hostname) $(cat /etc/hostname).local
+
+# The following lines are desirable for IPv6 capable hosts
+::1     ip6-localhost ip6-loopback
+fe00::0 ip6-localnet
+ff00::0 ip6-mcastprefix
+ff02::1 ip6-allnodes
+ff02::2 ip6-allrouters
+EOL
+}
+
+store_event() {
+    type=$1
+    now=$(date +%s%N)
+    # collect event
+    echo "{\"type\": \"${type}\", \"stamp\": ${now}}" > "${EVENTS_DIR}/${now}.json"
+}
+
+
+apply_duckie_password() {
+    local password_file=/data/config/duckie_password_hash
+    if [ -f "${password_file}" ] && grep -q '^duckie:\$6\$' "${password_file}"; then
+        if head -n 1 "${password_file}" | chpasswd --encrypted && usermod --unlock duckie; then
+            printf '%s' '!' > "${password_file}"
+        else
+            echo "Failed to update the duckie user password."
+        fi
+    fi
+}
+
+run_on_first_boot() {
+    echo "Setting up the robot for its first ever boot..."
+
+    # setup /etc/hosts
+    echo "Setting up the environment..."
+    setup_etc_hosts
+
+    # activate `booting` service
+    cp /etc/avahi/services/dt.booting.service.disabled /etc/avahi/services/dt.booting.service
+
+    if ! safe_grow_rootfs; then
+        echo "Root filesystem expansion failed; first-boot setup will retry after reboot."
+        return 1
+    fi
+
+    apply_duckie_password
+
+    # FIXME: this sanitizes files passed to it, but we are not passing any files to it
+    dt-sanitize-files
+
+    # sudo without a password
+    echo "duckie ALL=(ALL) NOPASSWD:ALL" | tee -a /etc/sudoers
+
+    # setup ssh access
+    echo "Setting up ssh..."
+    mkdir -p /home/duckie/.ssh
+    touch /home/duckie/.ssh/authorized_keys
+    echo "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDFiaiFeU0Pc3ZjiGbjJOIx28ghcWPoem8jU1OSeJnbTkKT79vrzjIbYjkBg7uBlXb6kLnbHLWHUnPlLk2IUQTxHHvakubEJkJxePdN6XO+q1sKpEvz+1GL60iBKhRljCZ9h/CcJ78kkyNQkexHT15ZDMhOnUd8c9zxwUHxSjzPSOH5ns8bxjU3oSjmzDEojPnQJmY6Evhf5DVcKXenxkzs4XgDEo+ldKo37i30iUoFCL30OsXCP2tPcn1j39qjL7vnaUBO9WqY8eOssOHAX7/K1dNN1lDvNCKspq/2f05Ss8LopSpe6hOiMnPB0RlotJbZn+784kV1B4nJpqLj+EQr DT2018key" | tee -a /home/duckie/.ssh/authorized_keys
+    chmod 755 /home/duckie
+    chmod 700 /home/duckie/.ssh
+    chmod 600 /home/duckie/.ssh/authorized_keys
+    chown -R duckie:duckie /home/duckie
+
+    # add user `duckie` to the `root` group
+    adduser duckie root
+
+    # setup docker
+    echo "Adding the user to the docker group..."
+    adduser duckie docker
+
+    # store the MAC addresses for future reference
+    echo "Storing debug information..."
+    cp /proc/*info /data/proc || true
+    cat /sys/class/net/en*/address > /data/stats/MAC/ethernet 2>/dev/null || true
+    cat /sys/class/net/wlan0/address > /data/stats/MAC/wlan0 2>/dev/null || true
+    cp /etc/os-release /data/stats/os-release || true
+
+    # make sure the user owns its folders
+    echo "Changing the ownership of the user directories..."
+    chown -R 1000:1000 /data /code
+    chmod -R 775 /data /code
+
+    # create swap
+    # echo "Setting up swap..."
+    # dd if=/dev/zero of=/swap0 bs=1M count=2048
+    # chmod 0600 /swap0
+    # mkswap /swap0
+    # echo "/swap0 swap swap" >>/etc/fstab
+    # swapon -a
+
+    # create tmpfs of size = 75% of the total memory
+    PHYMEM_SIZE=$(free --mega | awk '/^Mem:/{print $2}')
+    TMPFS_SIZE=$(python3 -c "print(int(0.75 * ${PHYMEM_SIZE}))")
+    echo "tmpfs /data/ramdisk tmpfs  defaults,noatime,nosuid,nodev,noexec,mode=0777,size=${TMPFS_SIZE}M 0 0" >> /etc/fstab
+
+    # reload systemctl and restart docker
+    systemctl daemon-reload
+    systemctl enable docker
+    systemctl restart docker
+
+    while ! timeout --signal=INT 5s docker ps; do
+        echo 'Waiting for Docker to start...'
+        sleep 2
+    done
+
+    # run customizable first-boot script
+    dt-init-first-boot
+
+    echo "Setting up the containers..."
+    dt-autoboot
+
+    # mark event
+    store_event "first_boot"
+
+    # collect usage stats
+    mkdir -p "${USAGE_DIR}/disk_image"
+    mkdir -p "${USAGE_DIR}/init_sd_card"
+    cp /data/stats/disk_image/build.json "${USAGE_DIR}/disk_image/$(date +%s%N).json"
+    cp /data/stats/init_sd_card/build.json "${USAGE_DIR}/init_sd_card/$(date +%s%N).json"
+
+    echo "Setting up completed!"
+}
+
+run_on_every_boot() {
+    echo "Setting up the robot for this boot..."
+
+    # activate `booting` service
+    cp /etc/avahi/services/dt.booting.service.disabled /etc/avahi/services/dt.booting.service
+
+    # setup /etc/hosts
+    setup_etc_hosts
+    apply_duckie_password
+
+    # run customizable any-boot script
+    dt-init-any-boot
+
+    # remove `booting` service
+    rm -f /etc/avahi/services/dt.booting.service
+
+    # get robot_type
+    if [ ${#ROBOT_TYPE} -le 0 ]; then
+        if [ -f "${ROBOT_TYPE_FILE}" ]; then
+            ROBOT_TYPE=$(cat "${ROBOT_TYPE_FILE}")
+        else
+            ROBOT_TYPE="duckiebot"
+        fi
+    fi
+
+    # get robot_hardware
+    if [ ${#ROBOT_HARDWARE} -le 0 ]; then
+        if [ -f "${ROBOT_HARDWARE_FILE}" ]; then
+            ROBOT_HARDWARE=$(cat "${ROBOT_HARDWARE_FILE}")
+        else
+            ROBOT_HARDWARE="__NOTSET__"
+        fi
+    fi
+
+    # launch triggers handlers
+    dt-serve-triggers
+
+    # mark event
+    store_event "boot"
+
+    echo "Setting up completed!"
+}
+
+FIRST_BOOT_EVIDENCE_FILE="/boot/dt.first.boot.evidence"
+if test -f "$FIRST_BOOT_EVIDENCE_FILE"; then
+    echo "$FIRST_BOOT_EVIDENCE_FILE exists so we assume this is not the first boot!"
+    run_on_every_boot 2>&1 | tee /data/logs/this_boot_init.log
+else
+    echo "$FIRST_BOOT_EVIDENCE_FILE does not exist so we assume this is the first boot!"
+    run_on_first_boot 2>&1 | tee /data/logs/first_boot_init.log
+    first_boot_status=${PIPESTATUS[0]}
+    if [ "$first_boot_status" -ne 0 ]; then
+        exit "$first_boot_status"
+    fi
+    touch "$FIRST_BOOT_EVIDENCE_FILE"
+    sync
+    reboot
+fi

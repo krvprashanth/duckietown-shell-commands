@@ -1,0 +1,9 @@
+{
+  "seccomp-profile": "/etc/docker/seccomp_profile.json",
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "5",
+    "compress": "true"
+  }
+}

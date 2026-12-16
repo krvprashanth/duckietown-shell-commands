@@ -1,0 +1,36 @@
+/*
+ * ROCK 5C equivalent of the Raspberry Pi line
+ *   dtoverlay=i2c-gpio,bus=3,i2c_gpio_sda=10,i2c_gpio_scl=9
+ * Bit-banged I2C on the 40-pin header:
+ *   SDA = pin 19 (GPIO1_A1)   SCL = pin 21 (GPIO1_A0)
+ * Registered as /dev/i2c-3 (for the PCA9685 PWM controller at 0x40).
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "rockchip,rk3588";
+
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			i2c_gpio3: i2c-gpio-3 {
+				compatible = "i2c-gpio";
+				/* flags 6 = GPIO_OPEN_DRAIN */
+				sda-gpios = <&gpio1 1 6>;	/* GPIO1_A1, pin 19 */
+				scl-gpios = <&gpio1 0 6>;	/* GPIO1_A0, pin 21 */
+				i2c-gpio,delay-us = <5>;	/* ~100 kHz */
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "okay";
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/aliases";
+		__overlay__ {
+			i2c3 = "/i2c-gpio-3";
+		};
+	};
+};

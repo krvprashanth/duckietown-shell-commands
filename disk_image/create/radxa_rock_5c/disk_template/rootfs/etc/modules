@@ -1,0 +1,7 @@
+# /etc/modules: kernel modules to load at boot time.
+#
+# This file contains the names of kernel modules that should be loaded
+# at boot time, one per line. Lines beginning with "#" are ignored.
+
+# userspace access to the I2C buses (motor HAT, IMU, ToF, display)
+i2c-dev

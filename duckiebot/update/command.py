@@ -439,7 +439,7 @@ class DTCommand(DTCommandAbs):
             dtslogger.warning(f"Could not get the robot hardware from robot '{robot}'")
             robot_hardware = questionary.select(
                 "Enter robot hardware:",
-                choices=["jetson_orin_nano", "jetson_nano", "raspberry_pi_64", "raspberry_pi", "virtual"],
+                choices=["jetson_orin_nano", "jetson_nano", "radxa_rock_5c", "raspberry_pi_64", "raspberry_pi", "virtual"],
             ).unsafe_ask()
             if not robot_hardware:
                 raise UserAborted()

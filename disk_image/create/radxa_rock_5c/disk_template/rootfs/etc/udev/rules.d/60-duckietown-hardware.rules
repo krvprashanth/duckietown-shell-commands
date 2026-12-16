@@ -1,0 +1,4 @@
+# Give the `duckie` user (and containers running as it) access to the robot's hardware buses.
+# /dev/i2c-* already belongs to the `i2c` group through the rules shipped with i2c-tools.
+SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"
+SUBSYSTEM=="spidev", KERNEL=="spidev*", GROUP="spi", MODE="0660"

@@ -3,6 +3,7 @@ from dt_shell import DTCommandAbs, dtslogger, DTShell
 from .raspberry_pi_arm64v8.private_command import DTCommand as RaspberryPi64Command
 from .jetson_nano.private_command import DTCommand as JetsonNanoCommand
 from .jetson_orin_nano.private_command import DTCommand as JetsonOrinNanoCommand
+from .radxa_rock_5c.private_command import DTCommand as RadxaRock5CCommand
 
 DEFAULT_DEVICE = "raspberry_pi_arm64v8"
 
@@ -10,6 +11,7 @@ DEVICE_TO_COMMAND = {
     "raspberry_pi_arm64v8": RaspberryPi64Command,
     "jetson_nano": JetsonNanoCommand,
     "jetson_orin_nano": JetsonOrinNanoCommand,
+    "radxa_rock_5c": RadxaRock5CCommand,
 }
 
 

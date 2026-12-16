@@ -1,0 +1,44 @@
+/*
+ * DTHUT WS2812 (NeoPixel) LEDs on the ROCK 5C, driven by SPI.
+ * The LED data line is on header pin 12 (GPIO18 on the Raspberry Pi).
+ * On the ROCK 5C pin 12 is GPIO4_A1, mux function 8 = SPI0_MOSI_M1.
+ * Only MOSI is muxed: SPI0 clock, MISO (pin 35) and CS stay free.
+ * Userspace encodes each LED bit as one SPI byte via /dev/spidev0.0.
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "rockchip,rk3588";
+
+	fragment@0 {
+		target = <&pinctrl>;
+		__overlay__ {
+			dthut-leds {
+				dthut_spi0_mosi: dthut-spi0-mosi {
+					/* GPIO4_A1, pin 12; pull-down keeps the data line low when idle */
+					rockchip,pins = <4 1 8 &pcfg_pull_down_drv_level_1>;
+				};
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&spi0>;
+		__overlay__ {
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <&dthut_spi0_mosi>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			spidev@0 {
+				/* the vendor 6.1 kernel binds spidev to "rockchip,spidev", Armbian to "armbian,spi-dev" */
+				compatible = "rockchip,spidev", "armbian,spi-dev";
+				reg = <0>;
+				spi-max-frequency = <6400000>;
+				status = "okay";
+			};
+		};
+	};
+};

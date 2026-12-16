@@ -1,0 +1,29 @@
+/*
+ * ROCK 5C equivalent of the Raspberry Pi line
+ *   dtoverlay=i2c-pwm-pca9685a,addr=0x40
+ * PCA9685 16-channel PWM controller at 0x40 on the bit-banged
+ * bus /dev/i2c-3 (node /i2c-gpio-3, from the i2c3-gpio overlay).
+ * Must be listed AFTER i2c3-gpio in user_overlays.
+ * Driver: pwm-pca9685 (out-of-tree module, see install script).
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "rockchip,rk3588";
+
+	fragment@0 {
+		target-path = "/i2c-gpio-3";
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			pca9685: pwm@40 {
+				compatible = "nxp,pca9685-pwm";
+				reg = <0x40>;
+				#pwm-cells = <3>;
+				status = "okay";
+			};
+		};
+	};
+};
